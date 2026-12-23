@@ -18,6 +18,31 @@ pub struct InlineBox {
     pub height: f32,
 }
 
+/// The root style's metrics, in layout units, that every line with content holds.
+///
+/// With a strut set, lines are sized as CSS sizes them: each run and box reaches its own
+/// distance above and below the baseline, and the line holds the furthest of each.
+#[derive(PartialEq, Debug, Clone, Copy)]
+pub struct Strut {
+    /// Typographic ascent of the root font.
+    pub ascent: f32,
+    /// Typographic descent of the root font.
+    pub descent: f32,
+    /// Line height of the root style.
+    pub line_height: f32,
+}
+
+/// Where an in-flow box sits in its line. A box without one has its bottom on the baseline.
+#[derive(PartialEq, Debug, Clone, Copy)]
+pub enum BoxAlign {
+    /// The box's top is this far above the line's baseline.
+    Baseline(f32),
+    /// The box's top is the line's top.
+    Top,
+    /// The box's bottom is the line's bottom.
+    Bottom,
+}
+
 /// Whether a box is in-flow (takes up space in the layout) or out-of-flow (e.g. absolutely positioned)
 /// or custom-out-of-flow (line-breaking should yield control flow)
 #[derive(PartialEq, Debug, Clone, Copy)]
@@ -37,4 +62,25 @@ pub enum InlineBoxKind {
     ///
     /// They can be used to implement advanced layout modes such as CSS's `float`
     CustomOutOfFlow,
+    /// The start margin, border and padding of a non-atomic inline box, `width` wide.
+    ///
+    /// It takes that room on the line without collapsing white space, and lines never
+    /// break between it and the content after it.
+    SpanStart,
+    /// The end margin, border and padding of a non-atomic inline box, `width` wide.
+    ///
+    /// Lines never break between it and the content before it.
+    SpanEnd,
+}
+
+impl InlineBoxKind {
+    /// Whether the box is an edge of a non-atomic inline box.
+    pub fn is_span_edge(self) -> bool {
+        matches!(self, Self::SpanStart | Self::SpanEnd)
+    }
+
+    /// Whether the box moves what follows it along the line.
+    pub fn takes_space(self) -> bool {
+        matches!(self, Self::InFlow | Self::SpanStart | Self::SpanEnd)
+    }
 }

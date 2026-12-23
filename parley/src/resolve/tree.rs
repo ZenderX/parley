@@ -4,7 +4,7 @@
 //! Hierarchical tree based style application.
 use alloc::{string::String, vec::Vec};
 
-use crate::style::WhiteSpaceCollapse;
+use crate::style::{TextWrapMode, WhiteSpaceCollapse};
 
 use super::{Brush, ResolvedProperty, ResolvedStyle, StyleRun};
 
@@ -13,13 +13,6 @@ struct StyleTreeNode<B: Brush> {
     parent: Option<usize>,
     style: ResolvedStyle<B>,
     style_id: Option<u16>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum ItemKind {
-    None,
-    InlineBox,
-    TextRun,
 }
 
 /// Builder for constructing a tree of styles
@@ -32,8 +25,15 @@ pub(crate) struct TreeStyleBuilder<B: Brush> {
     text: String,
     uncommitted_text: String,
     current_span: usize,
-    is_span_first: bool,
-    last_item_kind: ItemKind,
+    /// Whether the next collapsible space collapses away: at the start of the text, after a
+    /// forced break and after another collapsible space, in whichever span that was.
+    drop_space: bool,
+    /// The style of a collapsible space held back until content follows it on its line.
+    pending_space: Option<u16>,
+    /// Span ends pushed while a space was held back.
+    ends_before_space: Vec<usize>,
+    /// Span ends whose held back space was committed, so that they follow it.
+    ends_after_space: Vec<usize>,
 }
 
 impl<B: Brush> TreeStyleBuilder<B> {
@@ -52,8 +52,10 @@ impl<B: Brush> Default for TreeStyleBuilder<B> {
             text: String::new(),
             uncommitted_text: String::new(),
             current_span: usize::MAX,
-            is_span_first: false,
-            last_item_kind: ItemKind::None,
+            drop_space: true,
+            pending_space: None,
+            ends_before_space: Vec::new(),
+            ends_after_space: Vec::new(),
         }
     }
 }
@@ -76,76 +78,108 @@ impl<B: Brush> TreeStyleBuilder<B> {
             style_id: None,
         });
         self.current_span = 0;
-        self.is_span_first = true;
+        self.drop_space = true;
+        self.pending_space = None;
+        self.ends_before_space.clear();
+        self.ends_after_space.clear();
     }
 
     pub(crate) fn set_white_space_mode(&mut self, white_space_collapse: WhiteSpaceCollapse) {
+        // Text pushed so far keeps the mode it was pushed in
+        self.push_uncommitted_text();
         self.white_space_collapse = white_space_collapse;
     }
 
-    pub(crate) fn set_is_span_first(&mut self, is_span_first: bool) {
-        self.is_span_first = is_span_first;
-    }
-
-    pub(crate) fn set_last_item_kind(&mut self, item_kind: ItemKind) {
-        self.last_item_kind = item_kind;
-    }
-
-    pub(crate) fn push_uncommitted_text(&mut self, is_span_last: bool) {
-        let uncommitted_text = core::mem::take(&mut self.uncommitted_text);
-        let span_text = match self.white_space_collapse {
-            WhiteSpaceCollapse::Preserve => uncommitted_text,
-            WhiteSpaceCollapse::Collapse => {
-                let mut span_text = uncommitted_text.as_str();
-
-                if self.is_span_first
-                    || (self.last_item_kind == ItemKind::TextRun
-                        && self
-                            .text
-                            .chars()
-                            .last()
-                            .is_some_and(|c| c.is_ascii_whitespace()))
-                {
-                    span_text = span_text.trim_start();
-                }
-                if is_span_last {
-                    span_text = span_text.trim_end();
-                }
-
-                // Collapse spaces
-                let mut last_char_whitespace = false;
-                span_text
-                    .chars()
-                    .filter_map(|c: char| {
-                        let this_char_whitespace = c.is_ascii_whitespace();
-                        let prev_char_whitespace = last_char_whitespace;
-                        last_char_whitespace = this_char_whitespace;
-
-                        if this_char_whitespace {
-                            if prev_char_whitespace {
-                                None
-                            } else {
-                                Some(' ')
-                            }
-                        } else {
-                            Some(c)
-                        }
-                    })
-                    .collect()
-            }
-        };
-
-        // Nothing to do if there is no uncommitted text.
-        if span_text.is_empty() {
+    /// Commits the text of the current span, collapsing white space as
+    /// [CSS Text](https://www.w3.org/TR/css-text-3/#white-space-phase-1) does: across span
+    /// edges, which by themselves collapse nothing.
+    pub(crate) fn push_uncommitted_text(&mut self) {
+        if self.uncommitted_text.is_empty() {
             return;
         }
+        let mut text = core::mem::take(&mut self.uncommitted_text);
+        match self.white_space_collapse {
+            WhiteSpaceCollapse::Preserve => {
+                // A collapsible space before a preserved segment break is removed
+                if text.starts_with('\n') {
+                    self.pending_space = None;
+                    self.ends_before_space.clear();
+                } else {
+                    self.commit_pending_space();
+                }
+                let style_index = self.resolve_current_style_id();
+                self.push_run(style_index, &text);
+                self.drop_space = text.ends_with('\n');
+            }
+            WhiteSpaceCollapse::Collapse => {
+                let style_index = self.resolve_current_style_id();
+                let mut words = text.split(|c: char| c.is_ascii_whitespace());
+                let mut separated = false;
+                for word in &mut words {
+                    if separated && !self.drop_space {
+                        self.pending_space = Some(style_index);
+                        self.drop_space = true;
+                    }
+                    separated = true;
+                    if !word.is_empty() {
+                        self.commit_pending_space();
+                        self.push_run(style_index, word);
+                        self.drop_space = false;
+                    }
+                }
+            }
+        }
+        // Keep the buffer's allocation for the next span
+        text.clear();
+        self.uncommitted_text = text;
+    }
 
-        let range = self.text.len()..(self.text.len() + span_text.len());
-        let style_index = self.resolve_current_style_id();
-        self.style_runs.push(StyleRun { style_index, range });
-        self.text.push_str(&span_text);
-        self.is_span_first = false;
-        self.last_item_kind = ItemKind::TextRun;
+    fn commit_pending_space(&mut self) {
+        if let Some(style_index) = self.pending_space.take() {
+            self.push_run(style_index, " ");
+            self.ends_after_space.append(&mut self.ends_before_space);
+        }
+    }
+
+    /// Commits the text before an in-flow inline box, which keeps the space before it.
+    pub(crate) fn push_inline_box(&mut self) {
+        self.push_uncommitted_text();
+        self.commit_pending_space();
+        self.drop_space = false;
+    }
+
+    /// Commits the text before a span's start edge. A space from before the span stays
+    /// before the edge, and the edge itself collapses nothing.
+    pub(crate) fn push_span_start(&mut self) {
+        self.push_uncommitted_text();
+        self.commit_pending_space();
+    }
+
+    /// Commits the text before a span's end edge, the box at `index`. A space still held
+    /// back goes before the edge only if content follows it on the line.
+    pub(crate) fn push_span_end(&mut self, index: usize) {
+        self.push_uncommitted_text();
+        if self.pending_space.is_some() {
+            self.ends_before_space.push(index);
+        }
+    }
+
+    /// The span ends which the text pushed since put a space before.
+    pub(crate) fn ends_after_space(&self) -> &[usize] {
+        &self.ends_after_space
+    }
+
+    fn push_run(&mut self, style_index: u16, text: &str) {
+        let start = self.text.len();
+        self.text.push_str(text);
+        let end = self.text.len();
+        match self.style_runs.last_mut() {
+            Some(run) if run.style_index == style_index => run.range.end = end,
+            _ => self.style_runs.push(StyleRun {
+                style_index,
+                range: start..end,
+            }),
+        }
     }
 
     fn resolve_current_style_id(&mut self) -> u16 {
@@ -158,12 +192,20 @@ impl<B: Brush> TreeStyleBuilder<B> {
         style_id
     }
 
+    pub(crate) fn root_style(&self) -> &ResolvedStyle<B> {
+        &self.tree[0].style
+    }
+
+    pub(crate) fn current_text_wrap_mode(&self) -> TextWrapMode {
+        self.tree[self.current_span].style.text_wrap_mode
+    }
+
     pub(crate) fn current_text_len(&self) -> usize {
         self.text.len()
     }
 
     pub(crate) fn push_style_span(&mut self, style: ResolvedStyle<B>) {
-        self.push_uncommitted_text(false);
+        self.push_uncommitted_text();
 
         self.tree.push(StyleTreeNode {
             parent: Some(self.current_span),
@@ -171,7 +213,6 @@ impl<B: Brush> TreeStyleBuilder<B> {
             style_id: None,
         });
         self.current_span = self.tree.len() - 1;
-        self.is_span_first = true;
     }
 
     pub(crate) fn push_style_modification_span(
@@ -186,7 +227,7 @@ impl<B: Brush> TreeStyleBuilder<B> {
     }
 
     pub(crate) fn pop_style_span(&mut self) {
-        self.push_uncommitted_text(true);
+        self.push_uncommitted_text();
 
         self.current_span = self.tree[self.current_span]
             .parent
@@ -210,7 +251,8 @@ impl<B: Brush> TreeStyleBuilder<B> {
             self.pop_style_span();
         }
 
-        self.push_uncommitted_text(true);
+        // The space still pending ends the block, so it is dropped
+        self.push_uncommitted_text();
 
         style_table.clear();
         style_runs.clear();
@@ -224,6 +266,7 @@ impl<B: Brush> TreeStyleBuilder<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
     use alloc::vec::Vec;
     use core::ops::Range;
 
@@ -306,5 +349,50 @@ mod tests {
         assert_eq!(style_runs[2].style_index, 2);
         assert_eq!(style_runs[3].style_index, 1);
         assert_eq!(style_runs[4].style_index, 0);
+    }
+
+    fn collapsed(build: impl FnOnce(&mut TreeStyleBuilder<u32>)) -> String {
+        let mut builder = TreeStyleBuilder::<u32>::default();
+        builder.begin(ResolvedStyle::default());
+        builder.set_white_space_mode(WhiteSpaceCollapse::Collapse);
+        build(&mut builder);
+        builder.finish(&mut Vec::new(), &mut Vec::new())
+    }
+
+    fn span(builder: &mut TreeStyleBuilder<u32>, text: &str) {
+        builder.push_style_span(ResolvedStyle::default());
+        builder.push_text(text);
+        builder.pop_style_span();
+    }
+
+    #[test]
+    fn span_edges_collapse_nothing_by_themselves() {
+        let text = collapsed(|b| {
+            b.push_text("  ");
+            span(b, " The quick ");
+            span(b, "");
+            span(b, " brown ");
+            b.push_text("fox");
+            span(b, " jumps  ");
+        });
+        assert_eq!(text, "The quick brown fox jumps");
+    }
+
+    #[test]
+    fn forced_breaks_and_boxes_bound_the_collapsing() {
+        let text = collapsed(|b| {
+            b.push_text("a ");
+            b.set_white_space_mode(WhiteSpaceCollapse::Preserve);
+            span(b, "\n");
+            b.set_white_space_mode(WhiteSpaceCollapse::Collapse);
+            b.push_text(" b ");
+            b.push_inline_box();
+            b.push_text(" c ");
+            b.set_white_space_mode(WhiteSpaceCollapse::Preserve);
+            span(b, "  d ");
+            b.set_white_space_mode(WhiteSpaceCollapse::Collapse);
+            b.push_text(" e ");
+        });
+        assert_eq!(text, "a\nb  c   d  e");
     }
 }

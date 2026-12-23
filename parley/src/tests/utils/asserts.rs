@@ -32,6 +32,8 @@ fn canonicalize_layout_data<B: Brush>(layout_data: &LayoutData<B>) -> LayoutData
         glyph.style_index = remap[glyph.style_index as usize];
     }
     normalized.styles = canonical_styles;
+    // Read against the first style, which only a tree builder makes the root's
+    normalized.root_font_runs.clear();
     normalized
 }
 

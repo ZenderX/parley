@@ -575,6 +575,12 @@ impl Selection {
                             }
                         }
                         LineItem::InlineBox(inline_box) => {
+                            // A span's edge before the selection is not part of it
+                            if inline_box.kind.is_span_edge() && cur_x == start_x {
+                                cur_x += inline_box.width as f64;
+                                start_x = cur_x;
+                                continue;
+                            }
                             box_advance += inline_box.width as f64;
                             // HACK: Don't display selections for inline boxes
                             // if they're the first thing in the line. This

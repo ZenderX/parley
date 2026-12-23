@@ -1,7 +1,7 @@
 // Copyright 2021 the Parley Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use crate::inline_box::InlineBox;
+use crate::inline_box::{BoxAlign, InlineBox, Strut};
 use crate::layout::{ContentWidths, Glyph, LineMetrics, RunMetrics, Style};
 use crate::style::Brush;
 use crate::util::nearly_zero;
@@ -263,6 +263,38 @@ pub(crate) struct LayoutItem {
     pub(crate) bidi_level: u8,
 }
 
+/// The vertical metrics DirectWrite reports, which browsers on Windows size lines by:
+/// the `OS/2` window metrics, unless the font asks for its typographic ones.
+#[cfg(all(target_os = "windows", feature = "windows-line-metrics"))]
+fn windows_line_metrics(
+    font: &skrifa::FontRef<'_>,
+    font_size: f32,
+    mut metrics: skrifa::metrics::Metrics,
+) -> skrifa::metrics::Metrics {
+    use skrifa::raw::TableProvider;
+    use skrifa::raw::tables::os2::SelectionFlags;
+
+    let Ok(os2) = font.os2() else {
+        return metrics;
+    };
+    let (ascent, descent) = (os2.us_win_ascent(), os2.us_win_descent());
+    if os2
+        .fs_selection()
+        .contains(SelectionFlags::USE_TYPO_METRICS)
+        || ascent == 0
+    {
+        return metrics;
+    }
+    let scale = font_size / f32::from(metrics.units_per_em);
+    let (ascent, descent) = (f32::from(ascent) * scale, f32::from(descent) * scale);
+    // The line gap shrinks by what the window metrics add to the `hhea` height
+    let height = metrics.ascent - metrics.descent + metrics.leading;
+    metrics.leading = (height - ascent - descent).max(0.0);
+    metrics.ascent = ascent;
+    metrics.descent = -descent;
+    metrics
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LayoutData<B: Brush> {
     // General settings (directly from the "builder")
@@ -278,6 +310,14 @@ pub(crate) struct LayoutData<B: Brush> {
     // Output of style resolution (input to line breaking)
     pub(crate) styles: Vec<Style<B>>,
     pub(crate) inline_boxes: Vec<InlineBox>,
+    /// The sorted ids of the inline boxes that are no break opportunity.
+    pub(crate) nowrap_boxes: Vec<u64>,
+    /// The alignments of the boxes not sitting on the baseline, sorted by id.
+    pub(crate) box_aligns: Vec<(u64, BoxAlign)>,
+    /// The root style's metrics, when lines are sized as CSS sizes them.
+    pub(crate) strut: Option<Strut>,
+    /// The runs asking for the first style's font and line height, in run order.
+    pub(crate) root_font_runs: Vec<usize>,
 
     // Output of shaping (input to line breaking)
     pub(crate) fonts: Vec<FontData>,
@@ -329,6 +369,10 @@ impl<B: Brush> Default for LayoutData<B> {
             coords: Vec::new(),
             styles: Vec::new(),
             inline_boxes: Vec::new(),
+            nowrap_boxes: Vec::new(),
+            box_aligns: Vec::new(),
+            strut: None,
+            root_font_runs: Vec::new(),
             runs: Vec::new(),
             items: Vec::new(),
             clusters: Vec::new(),
@@ -358,6 +402,10 @@ impl<B: Brush> LayoutData<B> {
         self.coords.clear();
         self.styles.clear();
         self.inline_boxes.clear();
+        self.nowrap_boxes.clear();
+        self.box_aligns.clear();
+        self.strut = None;
+        self.root_font_runs.clear();
         self.runs.clear();
         self.items.clear();
         self.clusters.clear();
@@ -412,7 +460,11 @@ impl<B: Brush> LayoutData<B> {
         let metrics = {
             let font = &self.fonts[font_index];
             let font_ref = skrifa::FontRef::from_index(font.data.as_ref(), font.index).unwrap();
-            skrifa::metrics::Metrics::new(&font_ref, skrifa::prelude::Size::new(font_size), coords)
+            let size = skrifa::prelude::Size::new(font_size);
+            let metrics = skrifa::metrics::Metrics::new(&font_ref, size, coords);
+            #[cfg(all(target_os = "windows", feature = "windows-line-metrics"))]
+            let metrics = windows_line_metrics(&font_ref, font_size, metrics);
+            metrics
         };
         let units_per_em = metrics.units_per_em as f32;
 
@@ -523,7 +575,37 @@ impl<B: Brush> LayoutData<B> {
         }
     }
 
+    /// Gives each span edge the lower bidi level of the text on its two sides, so that it
+    /// is reordered with its span without moving into an embedded run.
+    fn level_span_edges(&mut self) {
+        let base_level = self.base_level;
+        let is_edge = |boxes: &[InlineBox], item: &LayoutItem| {
+            item.kind == LayoutItemKind::InlineBox && boxes[item.index].kind.is_span_edge()
+        };
+        if !self.inline_boxes.iter().any(|b| b.kind.is_span_edge()) {
+            return;
+        }
+        let mut before = base_level;
+        let mut first_edge = 0;
+        for index in 0..=self.items.len() {
+            let item = self.items.get(index);
+            if item.is_some_and(|item| is_edge(&self.inline_boxes, item)) {
+                continue;
+            }
+            let after = item.map_or(base_level, |item| match item.kind {
+                LayoutItemKind::TextRun => self.runs[item.index].bidi_level,
+                LayoutItemKind::InlineBox => item.bidi_level,
+            });
+            for edge in &mut self.items[first_edge..index] {
+                edge.bidi_level = before.min(after);
+            }
+            before = after;
+            first_edge = index + 1;
+        }
+    }
+
     pub(crate) fn finish(&mut self) {
+        self.level_span_edges();
         for run in &self.runs {
             let word = run.word_spacing;
             let letter = run.letter_spacing;
@@ -551,6 +633,34 @@ impl<B: Brush> LayoutData<B> {
         }
     }
 
+    /// Whether the item at `index` is the end edge of a span.
+    pub(crate) fn is_span_end(&self, index: usize) -> bool {
+        self.items.get(index).is_some_and(|item| {
+            item.kind == LayoutItemKind::InlineBox
+                && self.inline_boxes[item.index].kind == InlineBoxKind::SpanEnd
+        })
+    }
+
+    /// Whether lines may break before and after `inline_box`.
+    pub(crate) fn box_wraps(&self, inline_box: &InlineBox) -> bool {
+        self.nowrap_boxes.binary_search(&inline_box.id).is_err()
+    }
+
+    pub(crate) fn box_align(&self, id: u64) -> Option<BoxAlign> {
+        let index = self.box_aligns.binary_search_by_key(&id, |&(id, _)| id);
+        index.ok().map(|index| self.box_aligns[index].1)
+    }
+
+    /// The top of `inline_box` in the line measured by `metrics`.
+    pub(crate) fn box_top(&self, inline_box: &InlineBox, metrics: &LineMetrics) -> f32 {
+        match self.box_align(inline_box.id) {
+            None => metrics.baseline - inline_box.height,
+            Some(BoxAlign::Baseline(ascent)) => metrics.baseline - ascent,
+            Some(BoxAlign::Top) => metrics.block_min_coord,
+            Some(BoxAlign::Bottom) => metrics.block_max_coord - inline_box.height,
+        }
+    }
+
     // TODO: this method does not handle mixed direction text at all.
     pub(crate) fn calculate_content_widths(&self) -> ContentWidths {
         fn whitespace_advance(cluster: Option<&ClusterData>) -> f32 {
@@ -567,7 +677,9 @@ impl<B: Brush> LayoutData<B> {
         let mut text_wrap_mode = TextWrapMode::Wrap;
         let mut prev_cluster: Option<&ClusterData> = None;
         let is_rtl = self.base_level & 1 == 1;
-        for item in &self.items {
+        // Width of the span starts since the last content: a break goes before them
+        let mut starts = 0.0;
+        for (item_index, item) in self.items.iter().enumerate() {
             match item.kind {
                 LayoutItemKind::TextRun => {
                     let run = &self.runs[item.index];
@@ -586,13 +698,15 @@ impl<B: Brush> LayoutData<B> {
                                     || style.overflow_wrap == OverflowWrap::Anywhere))
                         {
                             let trailing_whitespace = whitespace_advance(prev_cluster);
-                            min_width = min_width.max(running_min_width - trailing_whitespace);
-                            running_min_width = 0.0;
+                            min_width =
+                                min_width.max(running_min_width - starts - trailing_whitespace);
+                            running_min_width = starts;
                             if boundary == Boundary::Mandatory {
                                 max_width = max_width.max(running_max_width - trailing_whitespace);
                                 running_max_width = 0.0;
                             }
                         }
+                        starts = 0.0;
                         running_min_width += cluster.advance;
                         running_max_width += cluster.advance;
                         if !is_rtl {
@@ -604,18 +718,41 @@ impl<B: Brush> LayoutData<B> {
                 }
                 LayoutItemKind::InlineBox => {
                     let ibox = &self.inline_boxes[item.index];
-                    if ibox.kind == InlineBoxKind::InFlow {
+                    if ibox.kind.is_span_edge() {
                         running_max_width += ibox.width;
+                        running_min_width += ibox.width;
+                        if ibox.kind == InlineBoxKind::SpanStart {
+                            starts += ibox.width;
+                        }
+                    } else if ibox.kind == InlineBoxKind::InFlow {
+                        running_max_width += ibox.width;
+                        let wraps = self.box_wraps(ibox);
                         if text_wrap_mode == TextWrapMode::Wrap {
                             let trailing_whitespace = whitespace_advance(prev_cluster);
-                            min_width = min_width.max(running_min_width - trailing_whitespace);
-                            min_width = min_width.max(ibox.width);
-                            running_min_width = 0.0;
+                            min_width =
+                                min_width.max(running_min_width - starts - trailing_whitespace);
+                            if wraps {
+                                min_width = min_width.max(starts + ibox.width);
+                                // A span ending here holds on to the box
+                                running_min_width = if self.is_span_end(item_index + 1) {
+                                    starts + ibox.width
+                                } else {
+                                    0.0
+                                };
+                            } else {
+                                running_min_width = starts + ibox.width;
+                            }
                         } else {
                             running_min_width += ibox.width;
                         }
+                        if !wraps {
+                            text_wrap_mode = TextWrapMode::NoWrap;
+                        }
                     }
-                    prev_cluster = None;
+                    if !ibox.kind.is_span_edge() {
+                        starts = 0.0;
+                        prev_cluster = None;
+                    }
                 }
             }
             let trailing_whitespace = whitespace_advance(prev_cluster);

@@ -126,8 +126,11 @@ pub(crate) fn shape_text<'a, B: Brush>(
         let level = levels.get(char_index).copied().unwrap_or(0);
         if item.style_index != *style_index {
             item.style_index = *style_index;
+            let previous_line_height = style.line_height;
             style = &styles[*style_index as usize];
+            // A run holds one line height, the one its lines are measured by
             if !nearly_eq(style.font_size, item.size)
+                || style.line_height != previous_line_height
                 || style.locale != item.locale
                 || style.font_variations != item.variations
                 || style.font_features != item.features
@@ -477,6 +480,11 @@ fn shape_item<'a, B: Brush>(
         let segment_infos =
             &item_infos[segment_char_start..(segment_char_start + segment_char_count)];
 
+        // The item's style is already the next run's when a style change ended it
+        let style_index = segment_infos
+            .first()
+            .map_or(item.style_index, |&(_, index)| index);
+
         // Push harfrust-shaped run for the entire segment
         layout.data.push_run(
             FontData::new(font.font.blob.clone(), font.font.index),
@@ -485,7 +493,7 @@ fn shape_item<'a, B: Brush>(
             font.font.synthesis,
             &glyph_buffer,
             item.level,
-            item.style_index,
+            style_index,
             item.word_spacing,
             item.letter_spacing,
             segment_text,

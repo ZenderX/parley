@@ -12,10 +12,10 @@ use super::layout::Layout;
 use alloc::string::String;
 use core::ops::{Bound, Range, RangeBounds};
 
-use crate::InlineBoxKind;
 use crate::break_overrides::LineBreakOverrideFn;
 use crate::inline_box::InlineBox;
-use crate::resolve::{ResolvedStyle, StyleRun, tree::ItemKind};
+use crate::resolve::{ResolvedStyle, StyleRun};
+use crate::{InlineBoxKind, TextWrapMode};
 
 /// Builder for constructing a text layout with ranged attributes.
 #[must_use]
@@ -225,12 +225,17 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
     }
 
     pub fn push_inline_box(&mut self, mut inline_box: InlineBox) {
-        if inline_box.kind == InlineBoxKind::InFlow {
-            self.lcx.tree_style_builder.push_uncommitted_text(false);
-            self.lcx.tree_style_builder.set_is_span_first(false);
-            self.lcx
-                .tree_style_builder
-                .set_last_item_kind(ItemKind::InlineBox);
+        match inline_box.kind {
+            InlineBoxKind::InFlow => self.lcx.tree_style_builder.push_inline_box(),
+            InlineBoxKind::SpanStart => self.lcx.tree_style_builder.push_span_start(),
+            InlineBoxKind::SpanEnd => {
+                let index = self.lcx.inline_boxes.len();
+                self.lcx.tree_style_builder.push_span_end(index);
+            }
+            InlineBoxKind::OutOfFlow | InlineBoxKind::CustomOutOfFlow => {}
+        }
+        if self.lcx.tree_style_builder.current_text_wrap_mode() == TextWrapMode::NoWrap {
+            self.lcx.nowrap_boxes.push(inline_box.id);
         }
 
         // TODO: arrange type better here to factor out the index
@@ -258,6 +263,10 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
             .lcx
             .tree_style_builder
             .finish(&mut self.lcx.style_table, &mut self.lcx.style_runs);
+        for &index in self.lcx.tree_style_builder.ends_after_space() {
+            // The one byte of the collapsed space
+            self.lcx.inline_boxes[index].index += 1;
+        }
 
         // Call generic layout builder method
         build_into_layout(
@@ -269,6 +278,7 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
             self.fcx,
             self.line_break_override,
         );
+        mark_root_font_runs(layout, self.lcx);
 
         text
     }
@@ -278,6 +288,28 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
         let mut layout = Layout::default();
         let text = self.build_into(&mut layout);
         (layout, text)
+    }
+}
+
+/// Notes the runs which ask for the root style's font and line height, so are measured
+/// by the same primary font as the strut.
+fn mark_root_font_runs<B: Brush>(layout: &mut Layout<B>, lcx: &LayoutContext<B>) {
+    let root = lcx.tree_style_builder.root_style();
+    let data = &mut layout.data;
+    for (index, run) in data.runs.iter().enumerate() {
+        let Some(cluster) = data.clusters.get(run.cluster_range.start) else {
+            continue;
+        };
+        let style = &lcx.style_table[usize::from(cluster.style_index)];
+        if style.font_family == root.font_family
+            && style.font_size == root.font_size
+            && style.line_height == root.line_height
+            && style.font_weight == root.font_weight
+            && style.font_width == root.font_width
+            && style.font_style == root.font_style
+        {
+            data.root_font_runs.push(index);
+        }
     }
 }
 
@@ -347,6 +379,8 @@ fn build_into_layout<B: Brush>(
     // Move inline boxes into the layout
     layout.data.inline_boxes.clear();
     core::mem::swap(&mut layout.data.inline_boxes, &mut lcx.inline_boxes);
+    lcx.nowrap_boxes.sort_unstable();
+    core::mem::swap(&mut layout.data.nowrap_boxes, &mut lcx.nowrap_boxes);
 
     layout.data.finish();
 }

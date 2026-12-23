@@ -266,12 +266,16 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
 
                     self.item_index += 1;
                     self.glyph_start = 0;
-                    if inline_box.kind == InlineBoxKind::InFlow {
+                    if inline_box.kind.takes_space() {
                         self.offset += inline_box.width;
                     }
                     return Some(PositionedLayoutItem::InlineBox(PositionedInlineBox {
                         x,
-                        y: self.line.data.metrics.baseline - inline_box.height,
+                        y: self
+                            .line
+                            .layout
+                            .data
+                            .box_top(inline_box, &self.line.data.metrics),
                         width: inline_box.width,
                         height: inline_box.height,
                         id: inline_box.id,

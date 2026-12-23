@@ -1,11 +1,12 @@
 // Copyright 2025 the Parley Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use crate::InlineBox;
 use crate::layout::alignment::align;
 use crate::layout::alignment::unjustify;
 use crate::layout::data::LayoutData;
 use crate::style::Brush;
+use crate::{BoxAlign, InlineBox, Strut};
+use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
 
@@ -121,6 +122,26 @@ impl<B: Brush> Layout<B> {
 
     pub fn inline_boxes_mut(&mut self) -> &mut [InlineBox] {
         &mut self.data.inline_boxes
+    }
+
+    /// The strut set with [`set_strut`](Self::set_strut).
+    pub fn strut(&self) -> Option<Strut> {
+        self.data.strut
+    }
+
+    /// Sizes lines as CSS does, each holding at least `strut`. See [`Strut`].
+    ///
+    /// Call before breaking lines.
+    pub fn set_strut(&mut self, strut: Strut) {
+        self.data.strut = Some(strut);
+    }
+
+    /// Aligns the boxes named in `aligns`; every other box sits on the baseline.
+    ///
+    /// Call before breaking lines.
+    pub fn set_box_aligns(&mut self, mut aligns: Vec<(u64, BoxAlign)>) {
+        aligns.sort_unstable_by_key(|&(id, _)| id);
+        self.data.box_aligns = aligns;
     }
 
     /// Returns an iterator over the lines in the layout.

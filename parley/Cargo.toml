@@ -26,6 +26,9 @@ accesskit = ["dep:accesskit"]
 # Enables dictionary-based line and word breaking for complex scripts (CJK, Thai, Khmer, Lao, Myanmar).
 # When disabled, a lightweight segmenter is used that falls back to character-level breaks for those scripts.
 complex-scripts = []
+# Takes a font's vertical metrics as DirectWrite does on Windows, so lines are as tall as a
+# browser's there. Changes nothing on other targets.
+windows-line-metrics = []
 
 [dependencies]
 skrifa = { workspace = true }

@@ -17,7 +17,7 @@ use crate::layout::{
     LineMetrics, Run,
 };
 use crate::style::Brush;
-use crate::{InlineBoxKind, OverflowWrap, TextWrapMode};
+use crate::{BoxAlign, InlineBoxKind, OverflowWrap, Strut, TextWrapMode};
 
 use core::ops::Range;
 
@@ -53,6 +53,16 @@ struct LineState {
     /// We lag the text-wrap-mode by one cluster due to line-breaking boundaries only
     /// being triggered on the cluster after the linebreak.
     text_wrap_mode: TextWrapMode,
+
+    /// Set while the line ends in span starts: the item index, item end and x before
+    /// them, where a break opportunity found now goes.
+    before_starts: Option<(usize, usize, f32)>,
+    /// Whether the last cluster appended is a space.
+    after_space: bool,
+    /// A break opportunity after an atomic box waits for the span ends which follow it.
+    mark_after_ends: bool,
+    /// A forced break waits for the span ends which follow it, as they end on its line.
+    break_after_ends: bool,
 }
 
 #[derive(Clone, Default)]
@@ -196,6 +206,8 @@ impl BreakerState {
         self.line.clusters.end = self.cluster_idx + 1;
         self.cluster_idx += 1;
         self.line.x = next_x;
+        self.line.before_starts = None;
+        self.line.after_space = false;
         self.add_line_height(clusters_height);
     }
 
@@ -207,26 +219,38 @@ impl BreakerState {
         self.add_line_height(box_height);
     }
 
-    /// Store the current iteration state so that we can revert to it if we later want to take
-    /// the line breaking opportunity at this point.
-    fn mark_line_break_opportunity(&mut self) {
-        self.prev_boundary = Some(PrevBoundaryState {
+    /// The x a break opportunity found now would break at.
+    fn break_x(&self) -> f32 {
+        self.line.before_starts.map_or(self.line.x, |(_, _, x)| x)
+    }
+
+    /// The state to return to for a break opportunity found now.
+    fn boundary_state(&self) -> PrevBoundaryState {
+        let mut boundary = PrevBoundaryState {
             item_idx: self.item_idx,
             run_idx: self.run_idx,
             cluster_idx: self.cluster_idx,
             state: self.line.clone(),
-        });
+        };
+        if let Some((item_idx, items_end, x)) = self.line.before_starts {
+            boundary.item_idx = item_idx;
+            boundary.state.items.end = items_end;
+            boundary.state.x = x;
+            boundary.state.before_starts = None;
+        }
+        boundary
+    }
+
+    /// Store the current iteration state so that we can revert to it if we later want to take
+    /// the line breaking opportunity at this point.
+    fn mark_line_break_opportunity(&mut self) {
+        self.prev_boundary = Some(self.boundary_state());
     }
 
     /// Store the current iteration state so that we can revert to it if we later want to take
     /// an *emergency* line breaking opportunity at this point.
     fn mark_emergency_break_opportunity(&mut self) {
-        self.emergency_boundary = Some(PrevBoundaryState {
-            item_idx: self.item_idx,
-            run_idx: self.run_idx,
-            cluster_idx: self.cluster_idx,
-            state: self.line.clone(),
-        });
+        self.emergency_boundary = Some(self.boundary_state());
     }
 
     /// Revert boundary state to prev state
@@ -341,19 +365,24 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             line_indent,
         );
 
-        let line_height = self.state.line.running_line_height;
+        let broken_height = self.state.line.running_line_height;
         let line_y_start = self.state.line_y;
 
         self.state.items = self.lines.line_items.len();
         self.state.lines = self.lines.lines.len();
         self.state.line.x = 0.;
         self.state.line.running_line_height = 0.;
+        self.state.line.before_starts = None;
+        self.state.line.after_space = false;
+        self.state.line.mark_after_ends = false;
+        self.state.line.break_after_ends = false;
         self.state.prev_boundary = None;
         self.state.emergency_boundary = None;
 
-        self.finish_line(self.lines.lines.len() - 1, line_height);
+        self.finish_line(self.lines.lines.len() - 1, broken_height);
 
-        self.state.line_y += line_height as f64;
+        // A strut sizes the line from its baseline, so it can end up taller than broken
+        self.state.line_y += self.lines.lines.last().unwrap().metrics.line_height as f64;
 
         Some(YieldData::LineBreak(
             self.last_line_data(reason, line_y_start),
@@ -493,10 +522,20 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             match item.kind {
                 LayoutItemKind::InlineBox => {
                     let inline_box = &self.layout.data.inline_boxes[item.index];
+                    if inline_box.kind.is_span_edge() {
+                        let (kind, width) = (inline_box.kind, inline_box.width);
+                        if let Some(line_break) =
+                            self.break_at_span_edge(kind, width, max_advance, line_indent)
+                        {
+                            return Some(line_break);
+                        }
+                        continue;
+                    }
 
                     let (width_contribution, height_contribution) = match inline_box.kind {
                         InlineBoxKind::InFlow => (inline_box.width, inline_box.height),
                         InlineBoxKind::OutOfFlow => (0.0, 0.0),
+                        InlineBoxKind::SpanStart | InlineBoxKind::SpanEnd => unreachable!(),
                         // If the box is a `CustomOutOfFlow` box then we yield control flow back to the caller.
                         // It is then the caller's responsibility to handle placement of the box.
                         InlineBoxKind::CustomOutOfFlow => {
@@ -518,6 +557,37 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         return self.max_height_break_data(height_contribution);
                     }
 
+                    // A box under `nowrap` stays with what precedes it, unless that wraps
+                    let wraps = self.layout.data.box_wraps(inline_box);
+                    let preceded_by_wrapping = self.state.line.text_wrap_mode == TextWrapMode::Wrap;
+                    if !wraps
+                        && preceded_by_wrapping
+                        && inline_box.kind == InlineBoxKind::InFlow
+                        && self.state.line.x != 0.0
+                    {
+                        self.state.mark_line_break_opportunity();
+                    }
+                    if !wraps && !preceded_by_wrapping && next_x > max_advance {
+                        if let Some(prev) = self.state.prev_boundary.take() {
+                            self.state.reset_to(prev);
+                            return self.start_new_line(
+                                BreakReason::Regular,
+                                max_advance,
+                                line_indent,
+                            );
+                        }
+                    }
+
+                    // The end of a span may still overflow and take this box down with it
+                    if wraps
+                        && preceded_by_wrapping
+                        && inline_box.kind == InlineBoxKind::InFlow
+                        && self.layout.data.is_span_end(self.state.item_idx + 1)
+                        && self.state.break_x() != 0.0
+                    {
+                        self.state.mark_line_break_opportunity();
+                    }
+
                     // If the box fits on the current line (or we are at the start of the current line)
                     // then simply move on to the next item
                     if next_x <= max_advance || self.state.line.text_wrap_mode != TextWrapMode::Wrap
@@ -527,11 +597,34 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         self.state
                             .append_inline_box_to_line(next_x, height_contribution);
 
-                        // We can always line break after an inline box
-                        self.state.mark_line_break_opportunity();
+                        if inline_box.kind == InlineBoxKind::InFlow {
+                            self.state.line.before_starts = None;
+                            self.state.line.after_space = false;
+                        }
+
+                        // We can always line break after an inline box that wraps
+                        if wraps {
+                            if self.layout.data.is_span_end(self.state.item_idx) {
+                                self.state.line.mark_after_ends = true;
+                            } else {
+                                self.state.mark_line_break_opportunity();
+                            }
+                        } else if inline_box.kind == InlineBoxKind::InFlow {
+                            self.state.line.text_wrap_mode = TextWrapMode::NoWrap;
+                        }
                     } else {
+                        // The starts of the spans the box opens go down with it
+                        if self.state.line.before_starts.is_some() && self.state.break_x() != 0.0 {
+                            let boundary = self.state.boundary_state();
+                            self.state.reset_to(boundary);
+                            return self.start_new_line(
+                                BreakReason::Regular,
+                                max_advance,
+                                line_indent,
+                            );
+                        }
                         // If we're at the start of the line, this box will never fit, so consume it and accept the overflow.
-                        let reason = if self.state.line.x == 0.0 {
+                        let reason = if self.state.break_x() == 0.0 {
                             // println!("BOX EMERGENCY BREAK");
                             self.state
                                 .append_inline_box_to_line(next_x, height_contribution);
@@ -576,7 +669,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                             //
                             // We also don't record boundaries when the advance is 0. As we do not want overflowing content to cause extra consecutive
                             // line breaks. We should accept the overflowing fragment in that scenario.
-                            if !is_ligature_continuation && self.state.line.x != 0.0 {
+                            if !is_ligature_continuation && self.state.break_x() != 0.0 {
                                 self.state.mark_line_break_opportunity();
                                 // break_opportunity = true;
                             }
@@ -586,6 +679,12 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                             }
                             self.state
                                 .append_cluster_to_line(self.state.line.x, line_height);
+                            if self.state.cluster_idx == cluster_end
+                                && self.layout.data.is_span_end(self.state.item_idx + 1)
+                            {
+                                self.state.line.break_after_ends = true;
+                                continue;
+                            }
                             return self.start_new_line(
                                 BreakReason::Explicit,
                                 max_advance,
@@ -596,7 +695,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         style.overflow_wrap != OverflowWrap::Normal && !is_ligature_continuation
                         && text_wrap_mode == TextWrapMode::Wrap
                         // If we're at the start of the line, this particular cluster will never fit, so it's not a valid emergency break opportunity.
-                        && self.state.line.x != 0.0
+                        && self.state.break_x() != 0.0
                         {
                             self.state.mark_emergency_break_opportunity();
                         }
@@ -630,6 +729,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                             self.state.append_cluster_to_line(next_x, line_height);
                             if is_space {
                                 self.state.line.num_spaces += 1;
+                                self.state.line.after_space = true;
                             }
                         }
                         // Else we attempt to line break:
@@ -646,6 +746,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                     return self.max_height_break_data(line_height);
                                 }
                                 self.state.append_cluster_to_line(next_x, line_height);
+                                // Span ends stay with the space: break at what follows them
+                                if self.state.cluster_idx == cluster_end
+                                    && self.layout.data.is_span_end(self.state.item_idx + 1)
+                                {
+                                    self.state.line.after_space = true;
+                                    continue;
+                                }
                                 return self.start_new_line(
                                     BreakReason::Regular,
                                     max_advance,
@@ -705,6 +812,59 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         self.start_new_line(BreakReason::None, max_advance, line_indent)
     }
 
+    /// Appends a span edge to the line. A start edge never breaks the line, the content
+    /// after it does. An end edge which overflows takes the content before it along.
+    fn break_at_span_edge(
+        &mut self,
+        kind: InlineBoxKind,
+        width: f32,
+        max_advance: f32,
+        line_indent: f32,
+    ) -> Option<YieldData> {
+        let next_x = self.state.line.x + width;
+        if self.state.line.break_after_ends {
+            self.state.append_inline_box_to_line(next_x, 0.0);
+            if self.layout.data.is_span_end(self.state.item_idx) {
+                return None;
+            }
+            return self.start_new_line(BreakReason::Explicit, max_advance, line_indent);
+        }
+        if kind == InlineBoxKind::SpanStart {
+            let before = (
+                self.state.item_idx,
+                self.state.line.items.end,
+                self.state.line.x,
+            );
+            self.state.line.before_starts.get_or_insert(before);
+        } else if next_x > max_advance && self.state.line.text_wrap_mode == TextWrapMode::Wrap {
+            // An empty span after a space moves down whole
+            if self.state.line.after_space
+                && self.state.line.before_starts.is_some()
+                && self.state.break_x() != 0.0
+            {
+                self.state.mark_line_break_opportunity();
+            }
+            // Otherwise a space before the edge leaves the break to what follows
+            let is_held = self.state.line.after_space && self.state.line.before_starts.is_none();
+            if !is_held {
+                let (boundary, reason) = match self.state.prev_boundary.take() {
+                    Some(boundary) => (Some(boundary), BreakReason::Regular),
+                    None => (self.state.emergency_boundary.take(), BreakReason::Emergency),
+                };
+                if let Some(boundary) = boundary {
+                    self.state.reset_to(boundary);
+                    return self.start_new_line(reason, max_advance, line_indent);
+                }
+            }
+        }
+        self.state.append_inline_box_to_line(next_x, 0.0);
+        if self.state.line.mark_after_ends && !self.layout.data.is_span_end(self.state.item_idx) {
+            self.state.line.mark_after_ends = false;
+            self.state.mark_line_break_opportunity();
+        }
+        None
+    }
+
     /// Computes the next line in the paragraph by character count.
     ///
     /// This method breaks lines based on the number of characters rather than advance width.
@@ -735,7 +895,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     let inline_box = &self.layout.data.inline_boxes[item.index];
 
                     if inline_box.kind != InlineBoxKind::InFlow {
-                        self.state.append_inline_box_to_line(self.state.line.x, 0.0);
+                        let width = if inline_box.kind.is_span_edge() {
+                            inline_box.width
+                        } else {
+                            0.0
+                        };
+                        self.state
+                            .append_inline_box_to_line(self.state.line.x + width, 0.0);
                         continue;
                     }
 
@@ -981,10 +1147,16 @@ impl<'a, B: Brush> BreakLines<'a, B> {
 
         // Compute size of line's trailing whitespace. "Trailing" is considered the right edge
         // for LTR text and the left edge for RTL text.
+        // White space before a span's end still hangs
+        let is_span_end = |item: &&LineItemData| {
+            item.kind == LayoutItemKind::InlineBox
+                && self.layout.data.inline_boxes[item.index].kind == InlineBoxKind::SpanEnd
+        };
+        let mut items = self.lines.line_items[line.item_range.clone()].iter();
         let run = if self.layout.is_rtl() {
-            self.lines.line_items[line.item_range.clone()].first()
+            items.find(|item| !is_span_end(item))
         } else {
-            self.lines.line_items[line.item_range.clone()].last()
+            items.rfind(|item| !is_span_end(item))
         };
         line.metrics.trailing_whitespace = run
             .filter(|item| item.is_text_run() && item.has_trailing_whitespace)
@@ -1049,6 +1221,17 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             }
         }
 
+        let strut_extent = self.layout.data.strut.and_then(|strut| {
+            strut_extent(
+                &self.layout.data,
+                strut,
+                &self.lines.line_items[line.item_range.clone()],
+            )
+        });
+        if let Some(extent) = strut_extent {
+            line.metrics.line_height = extent.above + extent.below;
+        }
+
         line.metrics.leading =
             line.metrics.line_height - (line.metrics.ascent + line.metrics.descent);
 
@@ -1089,6 +1272,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         line.metrics.block_min_coord = line.metrics.baseline - ascent - leading_above.max(0.);
         line.metrics.block_max_coord = line.metrics.baseline + descent + leading_below.max(0.);
 
+        if let Some(extent) = strut_extent {
+            let top = if quantize { y.round() } else { y } as f32;
+            line.metrics.baseline = top + extent.above;
+            line.metrics.block_min_coord = top;
+            line.metrics.block_max_coord = top + line.metrics.line_height;
+        }
+
         // let max_advance = if self.state.line_max_advance < f32::MAX {
         //     self.state.line_max_advance
         // } else {
@@ -1098,6 +1288,103 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         line.metrics.inline_min_coord = self.state.line_x;
         line.metrics.inline_max_coord = self.state.line_x + self.state.line_max_advance;
     }
+}
+
+/// How far a line reaches from its baseline.
+#[derive(Clone, Copy)]
+struct Extent {
+    above: f32,
+    below: f32,
+}
+
+impl Extent {
+    /// A font's metrics with half of the leading on each side, rounded as Chrome does.
+    fn of_font(ascent: f32, descent: f32, line_height: f32, quantize: bool) -> Self {
+        let round = |value: f32| if quantize { value.round() } else { value };
+        let (ascent, descent) = (round(ascent), round(descent));
+        let half = (line_height - ascent - descent) * 0.5;
+        let half = if quantize { half.floor() } else { half };
+        let above = ascent + half;
+        Self {
+            above,
+            below: round(line_height) - above,
+        }
+    }
+
+    fn include(&mut self, other: Self) {
+        self.above = self.above.max(other.above);
+        self.below = self.below.max(other.below);
+    }
+}
+
+/// The CSS line box of `items`, or `None` for a line with no text and no in-flow box.
+fn strut_extent<B: Brush>(
+    data: &LayoutData<B>,
+    strut: Strut,
+    items: &[LineItemData],
+) -> Option<Extent> {
+    let strut = Extent::of_font(
+        strut.ascent,
+        strut.descent,
+        strut.line_height,
+        data.quantize,
+    );
+    let mut extent = strut;
+    let mut has_content = false;
+    // The tallest boxes aligned with the line's top and bottom edges
+    let (mut top, mut bottom) = (0.0_f32, 0.0_f32);
+    for item in items {
+        match item.kind {
+            LayoutItemKind::TextRun => {
+                has_content = true;
+                let run = &data.runs[item.index];
+                let has_root_font = data.root_font_runs.binary_search(&item.index).is_ok();
+                // The strut already holds the root's text, by its primary font: a browser
+                // does not grow a line for the other fonts which had some glyphs
+                if !item.is_whitespace && !has_root_font {
+                    extent.include(Extent::of_font(
+                        run.metrics.ascent,
+                        run.metrics.descent,
+                        run.metrics.line_height,
+                        data.quantize,
+                    ));
+                }
+            }
+            LayoutItemKind::InlineBox => {
+                let inline_box = &data.inline_boxes[item.index];
+                if inline_box.kind != InlineBoxKind::InFlow {
+                    // An empty span with horizontal edges still makes a line
+                    has_content |= inline_box.kind.is_span_edge();
+                    continue;
+                }
+                has_content = true;
+                let height = inline_box.height;
+                let ascent = match data.box_align(inline_box.id) {
+                    None => height,
+                    Some(BoxAlign::Baseline(ascent)) => ascent,
+                    Some(BoxAlign::Top) => {
+                        top = top.max(height);
+                        continue;
+                    }
+                    Some(BoxAlign::Bottom) => {
+                        bottom = bottom.max(height);
+                        continue;
+                    }
+                };
+                extent.include(Extent {
+                    above: ascent,
+                    below: height - ascent,
+                });
+            }
+        }
+    }
+    if top > extent.above + extent.below {
+        extent.below = top - extent.above;
+    }
+    if bottom > extent.above + extent.below {
+        extent.above = bottom - extent.below;
+    }
+    has_content.then_some(extent)
 }
 
 impl<B: Brush> Drop for BreakLines<'_, B> {
