@@ -3,4 +3,5 @@
 
 mod test_analysis;
 mod test_builders;
+mod test_line_break;
 mod utils;

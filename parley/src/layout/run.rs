@@ -217,6 +217,18 @@ impl<'a, B: Brush> Iterator for Clusters<'a, B> {
             data: self.run.layout.data.clusters.get(index)?,
         })
     }
+
+    // `skip` calls this: the default walks every cluster passed over
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        if let Some(last) = n.checked_sub(1) {
+            if self.rev {
+                self.range.nth_back(last)?;
+            } else {
+                self.range.nth(last)?;
+            }
+        }
+        self.next()
+    }
 }
 
 /// Metrics information for a run.

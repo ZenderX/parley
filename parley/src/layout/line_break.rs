@@ -54,15 +54,25 @@ struct LineState {
     /// being triggered on the cluster after the linebreak.
     text_wrap_mode: TextWrapMode,
 
-    /// Set while the line ends in span starts: the item index, item end and x before
-    /// them, where a break opportunity found now goes.
-    before_starts: Option<(usize, usize, f32)>,
+    /// Set while the line ends in span starts: the place before them, where a break
+    /// opportunity found now goes.
+    before_starts: Option<BeforeStarts>,
     /// Whether the last cluster appended is a space.
     after_space: bool,
     /// A break opportunity after an atomic box waits for the span ends which follow it.
     mark_after_ends: bool,
     /// A forced break waits for the span ends which follow it, as they end on its line.
     break_after_ends: bool,
+}
+
+/// The item and run indexes, item end and x before the span starts ending a line. The
+/// run index rewinds with the item index, past any run without a cluster.
+#[derive(Clone, Copy)]
+struct BeforeStarts {
+    item_idx: usize,
+    run_idx: usize,
+    items_end: usize,
+    x: f32,
 }
 
 #[derive(Clone, Default)]
@@ -171,6 +181,10 @@ pub struct BreakerState {
 
     /// The state of the current line
     line: LineState,
+    /// Where the current line starts: item, run and cluster index
+    line_start: (usize, usize, usize),
+    /// One past the last item handed out as a [`YieldData::InlineBoxBreak`]
+    yielded_items: usize,
 
     // Saved breaker states for reverting to a previously encountered line-breaking opportunity
     /// Saved breaker state for the last non-emergency line-breaking opportunity
@@ -193,6 +207,8 @@ impl Default for BreakerState {
             line_max_advance: 0.0,
             line_max_height: f32::MAX,
             line: LineState::default(),
+            line_start: (0, 0, 0),
+            yielded_items: 0,
             prev_boundary: None,
             emergency_boundary: None,
         }
@@ -214,14 +230,17 @@ impl BreakerState {
     /// Add inline box to line
     pub fn append_inline_box_to_line(&mut self, next_x: f32, box_height: f32) {
         self.item_idx += 1;
-        self.line.items.end += 1;
+        // Not one more than before: a run without a cluster may have been stepped over
+        self.line.items.end = self.item_idx;
         self.line.x = next_x;
         self.add_line_height(box_height);
     }
 
     /// The x a break opportunity found now would break at.
     fn break_x(&self) -> f32 {
-        self.line.before_starts.map_or(self.line.x, |(_, _, x)| x)
+        self.line
+            .before_starts
+            .map_or(self.line.x, |before| before.x)
     }
 
     /// The state to return to for a break opportunity found now.
@@ -232,25 +251,44 @@ impl BreakerState {
             cluster_idx: self.cluster_idx,
             state: self.line.clone(),
         };
-        if let Some((item_idx, items_end, x)) = self.line.before_starts {
-            boundary.item_idx = item_idx;
-            boundary.state.items.end = items_end;
-            boundary.state.x = x;
+        if let Some(before) = self.line.before_starts {
+            boundary.item_idx = before.item_idx;
+            boundary.run_idx = before.run_idx;
+            boundary.state.items.end = before.items_end;
+            boundary.state.x = before.x;
             boundary.state.before_starts = None;
         }
         boundary
     }
 
+    /// [`Self::boundary_state`], only if a line ending there holds a cluster or a box.
+    ///
+    /// Line breaking terminates because of this: every boundary is taken through here, and
+    /// every other break follows an append or has a non-zero x, so each line consumes
+    /// something. Taking a boundary at the line's own start would repeat the line forever.
+    fn boundary_past_start(&self) -> Option<PrevBoundaryState> {
+        let boundary = self.boundary_state();
+        let (item_idx, run_idx, cluster_idx) = self.line_start;
+        // Items less runs counts boxes: stepping past a used up run consumes nothing
+        let consumed = boundary.cluster_idx > cluster_idx
+            || boundary.item_idx - boundary.run_idx > item_idx - run_idx;
+        consumed.then_some(boundary)
+    }
+
     /// Store the current iteration state so that we can revert to it if we later want to take
     /// the line breaking opportunity at this point.
     fn mark_line_break_opportunity(&mut self) {
-        self.prev_boundary = Some(self.boundary_state());
+        if let Some(boundary) = self.boundary_past_start() {
+            self.prev_boundary = Some(boundary);
+        }
     }
 
     /// Store the current iteration state so that we can revert to it if we later want to take
     /// an *emergency* line breaking opportunity at this point.
     fn mark_emergency_break_opportunity(&mut self) {
-        self.emergency_boundary = Some(self.boundary_state());
+        if let Some(boundary) = self.boundary_past_start() {
+            self.emergency_boundary = Some(boundary);
+        }
     }
 
     /// Revert boundary state to prev state
@@ -264,7 +302,14 @@ impl BreakerState {
     #[inline(always)]
     fn add_line_height(&mut self, height: f32) {
         self.line.running_line_height = self.line.running_line_height.max(height);
-        self.line.max_height_exceeded = self.line.running_line_height > self.line_max_height;
+        self.line.max_height_exceeded = self.exceeds_max_height(self.line.running_line_height);
+    }
+
+    /// Whether `height` is over a limit the caller set. Without one, not even an infinite
+    /// height yields, as a yield which consumes nothing would repeat.
+    #[inline(always)]
+    fn exceeds_max_height(&self, height: f32) -> bool {
+        self.line_max_height < f32::MAX && height > self.line_max_height
     }
 
     /// Get the max-advance of the entire layout
@@ -370,6 +415,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
 
         self.state.items = self.lines.line_items.len();
         self.state.lines = self.lines.lines.len();
+        self.state.line_start = (
+            self.state.item_idx,
+            self.state.run_idx,
+            self.state.cluster_idx,
+        );
         self.state.line.x = 0.;
         self.state.line.running_line_height = 0.;
         self.state.line.before_starts = None;
@@ -539,6 +589,12 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         // If the box is a `CustomOutOfFlow` box then we yield control flow back to the caller.
                         // It is then the caller's responsibility to handle placement of the box.
                         InlineBoxKind::CustomOutOfFlow => {
+                            // A break before the box does not hand it out a second time
+                            if self.state.item_idx < self.state.yielded_items {
+                                self.state.append_inline_box_to_line(self.state.line.x, 0.0);
+                                continue;
+                            }
+                            self.state.yielded_items = self.state.item_idx + 1;
                             return Some(YieldData::InlineBoxBreak(BoxBreakData {
                                 inline_box_id: inline_box.id,
                                 inline_box_index: item.index,
@@ -553,7 +609,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     // println!("BOX next_x: {}", next_x);
 
                     let box_will_be_appended = next_x <= max_advance || self.state.line.x == 0.0;
-                    if height_contribution > self.state.line_max_height && box_will_be_appended {
+                    if self.state.exceeds_max_height(height_contribution) && box_will_be_appended {
                         return self.max_height_break_data(height_contribution);
                     }
 
@@ -563,11 +619,15 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     if !wraps
                         && preceded_by_wrapping
                         && inline_box.kind == InlineBoxKind::InFlow
-                        && self.state.line.x != 0.0
+                        && self.state.break_x() != 0.0
                     {
                         self.state.mark_line_break_opportunity();
                     }
-                    if !wraps && !preceded_by_wrapping && next_x > max_advance {
+                    if !wraps
+                        && !preceded_by_wrapping
+                        && inline_box.kind == InlineBoxKind::InFlow
+                        && next_x > max_advance
+                    {
                         if let Some(prev) = self.state.prev_boundary.take() {
                             self.state.reset_to(prev);
                             return self.start_new_line(
@@ -589,8 +649,12 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     }
 
                     // If the box fits on the current line (or we are at the start of the current line)
-                    // then simply move on to the next item
-                    if next_x <= max_advance || self.state.line.text_wrap_mode != TextWrapMode::Wrap
+                    // then simply move on to the next item. An out of flow box takes no room, and
+                    // one under `nowrap` with nothing to leave behind allows no break after it
+                    if next_x <= max_advance
+                        || self.state.line.text_wrap_mode != TextWrapMode::Wrap
+                        || inline_box.kind == InlineBoxKind::OutOfFlow
+                        || (!wraps && self.state.break_x() == 0.0)
                     {
                         // println!("BOX FITS");
 
@@ -602,8 +666,9 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                             self.state.line.after_space = false;
                         }
 
-                        // We can always line break after an inline box that wraps
-                        if wraps {
+                        // We can always line break after an inline box that wraps.
+                        // An out of flow box is no break opportunity of its own
+                        if wraps && inline_box.kind == InlineBoxKind::InFlow {
                             if self.layout.data.is_span_end(self.state.item_idx) {
                                 self.state.line.mark_after_ends = true;
                             } else {
@@ -614,8 +679,12 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         }
                     } else {
                         // The starts of the spans the box opens go down with it
-                        if self.state.line.before_starts.is_some() && self.state.break_x() != 0.0 {
-                            let boundary = self.state.boundary_state();
+                        let opens_spans =
+                            self.state.line.before_starts.is_some() && self.state.break_x() != 0.0;
+                        let before_opened = opens_spans
+                            .then(|| self.state.boundary_past_start())
+                            .flatten();
+                        if let Some(boundary) = before_opened {
                             self.state.reset_to(boundary);
                             return self.start_new_line(
                                 BreakReason::Regular,
@@ -830,11 +899,12 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             return self.start_new_line(BreakReason::Explicit, max_advance, line_indent);
         }
         if kind == InlineBoxKind::SpanStart {
-            let before = (
-                self.state.item_idx,
-                self.state.line.items.end,
-                self.state.line.x,
-            );
+            let before = BeforeStarts {
+                item_idx: self.state.item_idx,
+                run_idx: self.state.run_idx,
+                items_end: self.state.line.items.end,
+                x: self.state.line.x,
+            };
             self.state.line.before_starts.get_or_insert(before);
         } else if next_x > max_advance && self.state.line.text_wrap_mode == TextWrapMode::Wrap {
             // An empty span after a space moves down whole
@@ -1456,7 +1526,11 @@ fn commit_line<B: Brush>(
     let items_to_commit = &layout.data.items[state.items.clone()];
 
     // Compute first and last run index
-    let is_text_run = |item: &LayoutItem| item.kind == LayoutItemKind::TextRun;
+    // A run without a cluster must not take the override of the line's partial runs
+    let is_text_run = |item: &LayoutItem| {
+        item.kind == LayoutItemKind::TextRun
+            && !layout.data.runs[item.index].cluster_range.is_empty()
+    };
     let first_run_pos = items_to_commit.iter().position(is_text_run).unwrap_or(0);
     let last_run_pos = items_to_commit.iter().rposition(is_text_run).unwrap_or(0);
 

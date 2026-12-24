@@ -98,7 +98,8 @@ impl<'a, B: Brush> Line<'a, B> {
         GlyphRunIter {
             line: self.clone(),
             item_index: 0,
-            glyph_start: 0,
+            cluster_start: 0,
+            glyph_skip: 0,
             offset: 0.,
         }
     }
@@ -189,7 +190,10 @@ pub struct PositionedInlineBox {
 pub struct GlyphRun<'a, B: Brush> {
     run: Run<'a, B>,
     style: &'a Style<B>,
-    glyph_start: usize,
+    /// Visual index of the cluster holding the first glyph.
+    cluster_start: usize,
+    /// Glyphs of that cluster which belong to the glyph run before.
+    glyph_skip: usize,
     glyph_count: usize,
     offset: f32,
     baseline: f32,
@@ -226,8 +230,9 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
     pub fn glyphs(&'a self) -> impl Iterator<Item = Glyph> + 'a + Clone {
         self.run
             .visual_clusters()
+            .skip(self.cluster_start)
             .flat_map(|cluster| cluster.glyphs())
-            .skip(self.glyph_start)
+            .skip(self.glyph_skip)
             .take(self.glyph_count)
     }
 
@@ -248,7 +253,9 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
 struct GlyphRunIter<'a, B: Brush> {
     line: Line<'a, B>,
     item_index: usize,
-    glyph_start: usize,
+    // Kept as a cluster position: skipping by glyph count is quadratic in style changes
+    cluster_start: usize,
+    glyph_skip: usize,
     offset: f32,
 }
 
@@ -265,7 +272,8 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                         + self.line.data.metrics.offset;
 
                     self.item_index += 1;
-                    self.glyph_start = 0;
+                    self.cluster_start = 0;
+                    self.glyph_skip = 0;
                     if inline_box.kind.takes_space() {
                         self.offset += inline_box.width;
                     }
@@ -283,28 +291,34 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                     }));
                 }
                 LineItem::Run(run) => {
-                    let mut iter = run
-                        .visual_clusters()
-                        .flat_map(|c| c.glyphs())
-                        .skip(self.glyph_start);
-
-                    if let Some(first) = iter.next() {
-                        let mut advance = first.advance;
-                        let style_index = first.style_index();
-                        let mut glyph_count = 1;
-                        for glyph in iter.take_while(|g| g.style_index() == style_index) {
+                    let (cluster_start, glyph_skip) = (self.cluster_start, self.glyph_skip);
+                    let mut style_index = None;
+                    let mut glyph_count = 0;
+                    let mut advance = 0.;
+                    'clusters: for cluster in run.visual_clusters().skip(cluster_start) {
+                        for (index, glyph) in cluster.glyphs().enumerate().skip(self.glyph_skip) {
+                            if *style_index.get_or_insert(glyph.style_index())
+                                != glyph.style_index()
+                            {
+                                self.glyph_skip = index;
+                                break 'clusters;
+                            }
                             glyph_count += 1;
                             advance += glyph.advance;
                         }
+                        self.cluster_start += 1;
+                        self.glyph_skip = 0;
+                    }
+
+                    if let Some(style_index) = style_index {
                         let style = run.layout.data.styles.get(style_index)?;
-                        let glyph_start = self.glyph_start;
-                        self.glyph_start += glyph_count;
                         let offset = self.offset;
                         self.offset += advance;
                         return Some(PositionedLayoutItem::GlyphRun(GlyphRun {
                             run,
                             style,
-                            glyph_start,
+                            cluster_start,
+                            glyph_skip,
                             glyph_count,
                             offset: offset
                                 + self.line.data.metrics.inline_min_coord
@@ -314,7 +328,8 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                         }));
                     }
                     self.item_index += 1;
-                    self.glyph_start = 0;
+                    self.cluster_start = 0;
+                    self.glyph_skip = 0;
                 }
             }
         }
